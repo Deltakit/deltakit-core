@@ -14,6 +14,7 @@ from deltakit_core.decoding_graphs import (
     DetectorRecorder,
     EdgeRecord,
     LogicalsInEdges,
+    collect_edges,
     observable_warning,
 )
 from deltakit_core.decoding_graphs._dem_parsing import CoordinateOffset, DetectorCounter
@@ -544,3 +545,25 @@ class TestLogicalsInEdges:
             logical.issubset(parser.error_handler.edges)
             for logical in parser.error_handler.logicals
         )
+
+
+class TestCollectEdges:
+    @pytest.mark.parametrize(
+        ("dem_str", "detector_offset", "expected"),
+        [
+            ("error(0.05) D0 D0 L0 L0", 0, []),
+            ("error(0.05) D0 D0 D1", 2, [({3}, 0.05, [])]),
+            ("error(0.05) D0 D0 D0 L1 L0 L1", 0, [({0}, 0.05, [0])]),
+            ("error(0.05) D0 L2 L0 L2 L1", 0, [({0}, 0.05, [0, 1])]),
+            ("error(0.05) D0 D0 L0 L0 ^ D1 L0", 0, [({1}, 0.05, [0])]),
+            ("error(0.05) D0 D0 L2", 0, [(set(), 0.05, [2])]),
+        ],
+    )
+    def test_collect_edges_cancels_duplicate_targets_mod_2(
+        self,
+        dem_str: str,
+        detector_offset: int,
+        expected: list[tuple[set[int], float, list[int]]],
+    ):
+        dem = stim.DetectorErrorModel(dem_str)
+        assert list(collect_edges(dem[0], detector_offset)) == expected
