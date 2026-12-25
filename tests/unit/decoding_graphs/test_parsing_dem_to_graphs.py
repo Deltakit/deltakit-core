@@ -533,6 +533,45 @@ def test_dem_with_single_coordinate_detector_has_correct_detector_record(
     assert graph.detector_records[0].time == 3
 
 
+@pytest.mark.parametrize(
+    ("dem_lines", "expected_flips"),
+    [
+        (["error(0.1) D0", "error(0.001) D0 L0"], [False]),
+        (["error(0.001) D0 L0", "error(0.1) D0"], [False]),
+        (["error(0.04) D0 L0", "error(0.06) D0", "error(0.04) D0 L0"], [True]),
+        (["error(0.04) D0", "error(0.06) D0 L0", "error(0.04) D0"], [False]),
+        (["error(0.01) D0 D1 L0", "error(0.05) D0 D1 L1"], [False, True]),
+        (["error(0.05) D0 D1 L1", "error(0.01) D0 D1 L0"], [False, True]),
+        (["error(0.08) D0 D1 L0 L1", "error(0.02) D0 D1 L0"], [True, True]),
+        (["error(0.02) D0 D1 L0 L1", "error(0.08) D0 D1 L0"], [True, False]),
+        (["error(0.05) D0", "error(0.05) D0 L0"], [False]),
+        (["error(0.05) D0 L0", "error(0.05) D0"], [False]),
+    ],
+)
+def test_conflicting_logical_same_syndrome_merge_uses_dominant_observable_class(
+    dem_to_graph_method,
+    dem_lines: list[str],
+    expected_flips: list[bool],
+):
+    dem = stim.DetectorErrorModel("\n".join(dem_lines))
+    graph, logicals = dem_to_graph_method(dem)
+    assert len(graph.edges) == 1
+    merged_edge = graph.edges[0]
+    assert [merged_edge in logical_set for logical_set in logicals] == expected_flips
+
+
+def test_duplicate_targets_cancel_mod_2_in_graph_construction(dem_to_graph_method):
+    dem_cancelled = stim.DetectorErrorModel("error(0.05) D0 D0 L0 L0")
+    graph_cancelled, logicals_cancelled = dem_to_graph_method(dem_cancelled)
+    assert len(graph_cancelled.edges) == 0
+    assert logicals_cancelled == [set()]
+
+    dem_reduced = stim.DetectorErrorModel("error(0.05) D0 D0 D1 D2 L0 L0 L0")
+    graph_reduced, logicals_reduced = dem_to_graph_method(dem_reduced)
+    assert len(graph_reduced.edges) == 1
+    assert logicals_reduced == [{graph_reduced.edges[0]}]
+
+
 class TestDemToDecodingHyperGraph:
     """Tests for .dem -> hypergraph conversion. Includes test cases using
     .dem files both with and without hyperedges.

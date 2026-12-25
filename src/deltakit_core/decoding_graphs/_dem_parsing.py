@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import collections.abc
 import warnings
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from itertools import chain, zip_longest
 from typing import Generic, Protocol, Self, TypeVar, cast
@@ -115,6 +115,38 @@ def observable_warning(logical_observable: stim.DemInstruction) -> None:
     )
 
 
+def _bernoulli_xor(p_a: float, p_b: float) -> float:
+    """Return the odd-parity probability of two independent Bernoulli events.
+
+    Args:
+        p_a: Probability of the first event.
+        p_b: Probability of the second event.
+
+    Returns:
+        Probability that an odd number of the two events occur.
+    """
+    return p_a * (1 - p_b) + p_b * (1 - p_a)
+
+
+def _select_dominant_logicals(
+    class_probs: dict[tuple[int, ...], float],
+) -> tuple[int, ...]:
+    """Select the highest-probability observable class with deterministic tie-breaking.
+
+    Args:
+        class_probs: Mapping from sorted observable-index tuples to merged
+            probabilities.
+
+    Returns:
+        Observable-index tuple with maximum probability (ties broken by fewer
+        flipped observables, then lexicographically).
+    """
+    return min(
+        class_probs.items(),
+        key=lambda item: (-item[1], len(item[0]), item[0]),
+    )[0]
+
+
 def collect_edges(
     error: stim.DemInstruction, detector_offset: int
 ) -> Iterator[tuple[set[int], float, list[int]]]:
@@ -145,18 +177,21 @@ def collect_edges(
     """
     p_err = error.args_copy()[0]
     vertices_in_edge: set[int] = set()
-    logicals_affected: list[int] = []
+    logicals_in_edge: set[int] = set()
     for target in chain(
         cast(list[stim.DemTarget], error.targets_copy()), (stim.target_separator(),)
     ):
         if target.is_separator():
-            yield vertices_in_edge, p_err, logicals_affected
-            vertices_in_edge = set()
-            logicals_affected = []
+            if vertices_in_edge or logicals_in_edge:
+                yield vertices_in_edge, p_err, sorted(logicals_in_edge)
+                vertices_in_edge = set()
+                logicals_in_edge = set()
         elif target.is_relative_detector_id():
-            vertices_in_edge.add(detector_offset + target.val)
+            vertices_in_edge.symmetric_difference_update(
+                (detector_offset + target.val,)
+            )
         elif target.is_logical_observable_id():
-            logicals_affected.append(target.val)
+            logicals_in_edge.symmetric_difference_update((target.val,))
 
 
 class LogicalsInEdges(ErrorHandler):
@@ -278,6 +313,9 @@ def dem_to_hypergraph_and_logicals(
         edges which affect the logical.
     """
     edge_records: dict[DecodingHyperEdge, EdgeRecord] = {}
+    edge_class_probs: defaultdict[DecodingHyperEdge, dict[tuple[int, ...], float]] = (
+        defaultdict(dict)
+    )
     logicals_affected: list[set[DecodingHyperEdge]] = [
         set() for _ in range(dem.num_observables)
     ]
@@ -287,20 +325,28 @@ def dem_to_hypergraph_and_logicals(
         logicals hyperedges which are not multiedges from error instructions."""
         for vertices, p_err, logicals in collect_edges(error, detector_offset):
             hyperedge = DecodingHyperEdge(vertices)
+            obs_key = tuple(logicals)
+            class_probs = edge_class_probs[hyperedge]
+            old_class_p = class_probs.get(obs_key)
+            class_probs[obs_key] = (
+                p_err if old_class_p is None else _bernoulli_xor(p_err, old_class_p)
+            )
             old_hyperedge_record = edge_records.get(hyperedge)
             if old_hyperedge_record is not None:
-                p_err = p_err * (  # noqa: PLW2901
-                    1 - old_hyperedge_record.p_err
-                ) + old_hyperedge_record.p_err * (1 - p_err)
-                old_hyperedge_record.p_err = p_err
-            edge_records[hyperedge] = EdgeRecord(p_err=p_err)
-            for logical_index in logicals:
-                logicals_affected[logical_index].add(hyperedge)
+                old_hyperedge_record.p_err = _bernoulli_xor(
+                    p_err, old_hyperedge_record.p_err
+                )
+            else:
+                edge_records[hyperedge] = EdgeRecord(p_err=p_err)
 
     parser = DemParser(
         error_handler_no_multiedges, DetectorRecorder(), observable_warning
     )
     parser.parse(dem)
+
+    for hyperedge, class_probs in edge_class_probs.items():
+        for logical_index in _select_dominant_logicals(class_probs):
+            logicals_affected[logical_index].add(hyperedge)
 
     return (
         DecodingHyperGraph(
@@ -337,6 +383,9 @@ def dem_to_decoding_graph_and_logicals(
     boundary = dem.num_detectors
     graph = _QECNX()
     graph.add_node(boundary, **DetectorRecord((-1, -1), 0))
+    edge_class_probs: defaultdict[DecodingEdge, dict[tuple[int, ...], float]] = (
+        defaultdict(dict)
+    )
     logicals_affected: list[set[DecodingEdge]] = [
         set() for _ in range(dem.num_observables)
     ]
@@ -358,20 +407,19 @@ def dem_to_decoding_graph_and_logicals(
                 raise ValueError(msg)
 
             u, v = (next(iter(vertices)), boundary) if degree == 1 else tuple(vertices)
-            old_edge_data = (
-                edge_data
-                if (edge_data := graph.get_edge_data(u, v)) is not None
-                else None
-            )
-            if old_edge_data is not None:
-                old_p_err = old_edge_data["p_err"]
-                p_err = p_err * (1 - old_p_err) + old_p_err * (1 - p_err)  # noqa: PLW2901
-
             edge = DecodingEdge(u, v)
-            edge_record = EdgeRecord(p_err=p_err)
-            graph.add_edge(u, v, **edge_record)
-            for logical_index in logicals:
-                logicals_affected[logical_index].add(edge)
+            obs_key = tuple(logicals)
+            class_probs = edge_class_probs[edge]
+            old_class_p = class_probs.get(obs_key)
+            class_probs[obs_key] = (
+                p_err if old_class_p is None else _bernoulli_xor(p_err, old_class_p)
+            )
+            merged_p_err = (
+                _bernoulli_xor(p_err, edge_data["p_err"])
+                if (edge_data := graph.get_edge_data(u, v)) is not None
+                else p_err
+            )
+            graph.add_edge(u, v, **EdgeRecord(p_err=merged_p_err))
 
     def detector_handler(
         detector: stim.DemInstruction,
@@ -390,6 +438,10 @@ def dem_to_decoding_graph_and_logicals(
 
     parser = DemParser(error_handler, detector_handler, observable_warning)
     parser.parse(dem)
+
+    for edge, class_probs in edge_class_probs.items():
+        for logical_index in _select_dominant_logicals(class_probs):
+            logicals_affected[logical_index].add(edge)
 
     return NXDecodingGraph(graph, [boundary]), logicals_affected
 
